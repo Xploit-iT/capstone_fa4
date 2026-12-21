@@ -1,0 +1,11 @@
+.env
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Durable data stays in named volumes; keep mounted working dirs out of git.
+data/incoming/*
+data/reports/*
+!data/incoming/.gitkeep
+!data/reports/.gitkeep
