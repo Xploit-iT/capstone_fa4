@@ -94,6 +94,12 @@ currency_symbol_map:
 
  
 
+# Accepted alternative (e.g. local-language) vendor names, keyed by ERP vendor_id.
+vendor_aliases:
+  VEND-003:
+    - Transporte Ibérico S.A.
+    - Transporte Iberico S.A.
+
 validation_policies:
 
   missing_field_action: flag            # record in missing_fields; does not by itself force reject

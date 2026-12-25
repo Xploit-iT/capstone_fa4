@@ -175,7 +175,12 @@ def validate_business(
     invoice_vendor = (fields.vendor_name or "").strip().lower()
 
     # A vendor id on the PO that mock-ERP does not know (404) is skipped silently, as in the legacy node.
-    if vendor and invoice_vendor and invoice_vendor != vendor.vendor_name.strip().lower():
+    known_names = {vendor.vendor_name.strip().lower()} if vendor else set()
+    if vendor:
+        aliases = (rules if rules is not None else load_rules()).get("vendor_aliases", {}) or {}
+        known_names.update(str(a).strip().lower() for a in aliases.get(vendor.vendor_id, []))
+
+    if vendor and invoice_vendor and invoice_vendor not in known_names:
         discrepancies.append(
             {
                 "field_name": "vendor_name",
@@ -200,6 +205,8 @@ def validate_business(
     po_lines_by_sku = {li.sku_code: li for li in po.line_items}
     for item in line_items:
         po_line = po_lines_by_sku.get(item.item_code)
+        if po_line is None and not item.item_code:
+            continue  # invoices without SKU codes cannot be matched to a PO line or SKU
         if po_line is None:
             sku = erp.get_sku(item.item_code)
             if sku is None:

@@ -15,9 +15,9 @@ single retrieve+generate pass, not a pipeline that already self-corrects.
 
 Usage (run inside the agent container, which already has network access to
 Postgres/Qdrant/Bedrock):
-    docker compose exec agent pip install -r eval/requirements.txt
-    docker compose exec agent python -m eval.run_ragas_eval --limit 15
-    docker compose exec agent python -m eval.run_ragas_eval --extra eval/custom_questions.json
+    docker compose exec agent pip install -r rag/eval/requirements.txt
+    docker compose exec agent python -m rag.eval.run_ragas_eval --limit 15
+    docker compose exec agent python -m rag.eval.run_ragas_eval --extra rag/eval/custom_questions.json
 """
 
 import argparse
@@ -30,10 +30,10 @@ from ragas.embeddings import LangchainEmbeddingsWrapper
 from ragas.llms import LangchainLLMWrapper
 from ragas.metrics import AnswerRelevancy, ContextPrecision, ContextRecall, Faithfulness
 
-from eval.build_dataset import build_dataset
+from rag.eval.build_dataset import build_dataset
 from llm import embedding_model, rag_llm
 from logging_setup import get_logger
-from rag_graph import augmentation_node, generation_node, retrieval_node
+from rag.graph.rag_graph import augmentation_node, generation_node, retrieval_node
 
 logger = get_logger(__name__)
 

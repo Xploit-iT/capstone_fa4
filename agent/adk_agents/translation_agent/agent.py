@@ -25,7 +25,7 @@ from pydantic import ValidationError
 
 import config as persona
 from logging_setup import get_logger
-from services import cache
+from rag import cache
 
 from .errors import InvalidInputError, InvalidTranslationResponseError, TranslationError
 from .schemas import TranslationResult

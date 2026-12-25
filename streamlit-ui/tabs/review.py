@@ -1,4 +1,5 @@
 import html
+from pathlib import Path
 from datetime import date, datetime
 from decimal import Decimal
 
@@ -17,6 +18,58 @@ EDITABLE_FIELDS = [
     ("currency", "Currency"),
     ("total_amount", "Total amount"),
 ]
+
+
+# Discrepancy field names (agent validation) that a reviewer can fix by editing a header field.
+_DISCREPANCY_TO_FIELD = {
+    "vendor_name": "vendor_name",
+    "po_number": "po_number",
+    "currency": "currency",
+    "currency_not_accepted": "currency",
+    "total_amount_arithmetic": "total_amount",
+    "tax_calculation": "total_amount",
+    "tax_calculation_erp": "total_amount",
+}
+
+
+def _fields_needing_edit(missing_fields: list[str], discrepancies: list[dict]) -> set[str]:
+    editable_keys = {key for key, _ in EDITABLE_FIELDS}
+    needed = {f for f in missing_fields if f in editable_keys}
+    for d in discrepancies:
+        key = _DISCREPANCY_TO_FIELD.get(d.get("field_name"))
+        if key:
+            needed.add(key)
+    return needed
+
+
+_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
+
+
+@st.cache_data(show_spinner=False)
+def _pdf_page_images(path: str) -> list[bytes]:
+    import fitz  # PyMuPDF
+
+    with fitz.open(path) as doc:
+        return [page.get_pixmap(dpi=130).tobytes("png") for page in doc]
+
+
+def _render_invoice_document(file_path: str | None) -> None:
+    """Shows the original invoice (PDF pages or image) so the reviewer can compare it with the form."""
+    st.markdown("**Original invoice**")
+    path = Path(file_path) if file_path else None
+    if path is None or not path.is_file():
+        st.caption("The original invoice file is not available.")
+        return
+
+    with st.container(height=720, border=True):
+        try:
+            if path.suffix.lower() in _IMAGE_SUFFIXES:
+                st.image(str(path), use_column_width=True)
+            else:
+                for page_image in _pdf_page_images(str(path)):
+                    st.image(page_image, use_column_width=True)
+        except Exception as exc:
+            st.warning(f"Could not display {path.name}: {exc}")
 
 
 def _is_auto_approved(recommendation: str | None) -> bool:
@@ -167,9 +220,9 @@ def _render_change_panel(diff_key: str) -> None:
 def render() -> None:
     page_header("Review & correct", "Check extracted fields, correct mistakes and re-run validation")
 
-    invoices = db.list_invoices()
+    invoices = [inv for inv in db.list_invoices() if not _is_auto_approved(inv.get("recommendation"))]
     if not invoices:
-        st.info("No invoices have been processed yet.")
+        st.info("No invoices currently need review (none are flagged for manual review or rejected).")
         return
 
     options = {
@@ -218,97 +271,115 @@ def render() -> None:
         report = _render_report_section(invoice_id)
 
     with tab_edit:
-        with st.container(border=True):
-            st.markdown("**Correct extracted fields**")
-            with st.form(f"correction_form_{invoice_id}"):
-                new_values = {}
-                field_cols = st.columns(2, gap="medium")
-                for i, (key, label) in enumerate(EDITABLE_FIELDS):
-                    current = detail.get(key)
-                    with field_cols[i % 2]:
-                        if key == "invoice_date":
-                            val = st.date_input(label, value=current if isinstance(current, date) else None)
-                        elif key == "total_amount":
-                            val = st.number_input(label, value=float(current) if current is not None else 0.0, format="%.2f")
-                        else:
-                            val = st.text_input(label, value=_fmt(current) if current is not None else "")
-                    new_values[key] = val
-
-                name_cols = st.columns(2, gap="medium")
-                corrected_by = name_cols[0].text_input("Your name", placeholder="Reviewer name")
-                auto_revalidate = name_cols[1].checkbox("Revalidate automatically after saving", value=True)
-                submitted = st.form_submit_button("Save corrections", type="primary", use_container_width=True)
-
-            if submitted:
-                if not corrected_by:
-                    st.warning("Please enter your name before submitting corrections.")
+        doc_col, form_col = st.columns([1, 1], gap="medium")
+        with doc_col:
+            _render_invoice_document(detail.get("file_path"))
+        with form_col:
+            needs_edit = _fields_needing_edit(
+                reports.get_missing_values(report), db.get_discrepancies(invoice_id)
+            )
+            with st.container(border=True):
+                st.markdown("**Correct extracted fields**")
+                if needs_edit:
+                    st.caption(
+                        "Only fields with a missing value or a related discrepancy are editable: "
+                        + ", ".join(label for key, label in EDITABLE_FIELDS if key in needs_edit) + "."
+                    )
                 else:
-                    before_snapshot = _snapshot(detail)
-                    changed_fields = []
-                    for key, _ in EDITABLE_FIELDS:
-                        old, new = detail.get(key), new_values[key]
-                        if _fmt(old) != _fmt(new):
-                            changed_fields.append((key, old, new))
+                    st.caption(
+                        "No header field needs correction. Remaining findings (e.g. line items) are listed under "
+                        "Findings; use Manual revalidation below to re-run the checks."
+                    )
+                with st.form(f"correction_form_{invoice_id}"):
+                    new_values = {}
+                    field_cols = st.columns(2, gap="medium")
+                    for i, (key, label) in enumerate(EDITABLE_FIELDS):
+                        current = detail.get(key)
+                        locked = key not in needs_edit
+                        with field_cols[i % 2]:
+                            if key == "invoice_date":
+                                val = st.date_input(label, value=current if isinstance(current, date) else None, disabled=locked)
+                            elif key == "total_amount":
+                                val = st.number_input(label, value=float(current) if current is not None else 0.0, format="%.2f", disabled=locked)
+                            else:
+                                val = st.text_input(label, value=_fmt(current) if current is not None else "", disabled=locked)
+                        new_values[key] = val
 
-                    if not changed_fields:
-                        st.info("No changes detected — nothing to save.")
+                    name_cols = st.columns(2, gap="medium")
+                    corrected_by = name_cols[0].text_input("Your name", placeholder="Reviewer name")
+                    auto_revalidate = name_cols[1].checkbox("Revalidate automatically after saving", value=True)
+                    submitted = st.form_submit_button("Save corrections", type="primary", use_container_width=True, disabled=not needs_edit)
+
+                if submitted:
+                    if not corrected_by:
+                        st.warning("Please enter your name before submitting corrections.")
                     else:
-                        errors = []
-                        for key, old, new in changed_fields:
-                            result = api_client.submit_feedback(
-                                invoice_id=invoice_id, field_name=key,
-                                corrected_value=_fmt(new), corrected_by=corrected_by,
-                                original_value=_fmt(old) if old is not None else None,
-                            )
-                            if not result.get("ok"):
-                                errors.append(f"{key}: {result.get('error')}")
+                        before_snapshot = _snapshot(detail)
+                        changed_fields = []
+                        for key, _ in EDITABLE_FIELDS:
+                            old, new = detail.get(key), new_values[key]
+                            if _fmt(old) != _fmt(new):
+                                changed_fields.append((key, old, new))
 
-                        if errors:
-                            st.error("Some corrections failed to save:\n" + "\n".join(errors))
+                        if not changed_fields:
+                            st.info("No changes detected — nothing to save.")
                         else:
-                            reval = None
-                            if auto_revalidate:
-                                with st.spinner("Running revalidation pipeline…"):
-                                    reval = api_client.revalidate(invoice_id, triggered_by="human_correction")
-                                if not reval.get("ok"):
-                                    st.error(f"Revalidation failed: {reval.get('error')}")
-                            db.clear_cache()
-                            after_detail = db.get_invoice_detail(invoice_id)
-                            st.session_state[diff_key] = {
-                                "before": before_snapshot,
-                                "after": _snapshot(after_detail) if after_detail else before_snapshot,
-                                "corrected_by": corrected_by,
-                                "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                "reval": reval if reval and reval.get("ok") else None,
-                            }
-                            st.success(f"Saved {len(changed_fields)} correction(s).")
-                            st.rerun()
+                            errors = []
+                            for key, old, new in changed_fields:
+                                result = api_client.submit_feedback(
+                                    invoice_id=invoice_id, field_name=key,
+                                    corrected_value=_fmt(new), corrected_by=corrected_by,
+                                    original_value=_fmt(old) if old is not None else None,
+                                )
+                                if not result.get("ok"):
+                                    errors.append(f"{key}: {result.get('error')}")
 
-        with st.container(border=True):
-            reval_cols = st.columns([4, 1], vertical_alignment="center")
-            with reval_cols[0]:
-                st.markdown("**Manual revalidation**")
-                st.caption(
-                    "Re-runs validation → business-validation → reporting → rechunk/reindex, "
-                    "looping until the LLM auto-verifies the invoice or the iteration cap is hit."
-                )
-            if reval_cols[1].button("Revalidate now", use_container_width=True):
-                before_snapshot = _snapshot(detail)
-                with st.spinner("Running revalidation pipeline…"):
-                    reval = api_client.revalidate(invoice_id, triggered_by="manual_revalidate")
-                if reval.get("ok"):
-                    db.clear_cache()
-                    after_detail = db.get_invoice_detail(invoice_id)
-                    st.session_state[diff_key] = {
-                        "before": before_snapshot,
-                        "after": _snapshot(after_detail) if after_detail else before_snapshot,
-                        "corrected_by": "system (manual revalidate)",
-                        "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "reval": reval,
-                    }
-                    st.rerun()
-                else:
-                    st.error(f"Revalidation failed: {reval.get('error')}")
+                            if errors:
+                                st.error("Some corrections failed to save:\n" + "\n".join(errors))
+                            else:
+                                reval = None
+                                if auto_revalidate:
+                                    with st.spinner("Running revalidation pipeline…"):
+                                        reval = api_client.revalidate(invoice_id, triggered_by="human_correction")
+                                    if not reval.get("ok"):
+                                        st.error(f"Revalidation failed: {reval.get('error')}")
+                                db.clear_cache()
+                                after_detail = db.get_invoice_detail(invoice_id)
+                                st.session_state[diff_key] = {
+                                    "before": before_snapshot,
+                                    "after": _snapshot(after_detail) if after_detail else before_snapshot,
+                                    "corrected_by": corrected_by,
+                                    "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                    "reval": reval if reval and reval.get("ok") else None,
+                                }
+                                st.success(f"Saved {len(changed_fields)} correction(s).")
+                                st.rerun()
+
+            with st.container(border=True):
+                reval_cols = st.columns([4, 1], vertical_alignment="center")
+                with reval_cols[0]:
+                    st.markdown("**Manual revalidation**")
+                    st.caption(
+                        "Re-runs validation → business-validation → reporting → rechunk/reindex, "
+                        "looping until the LLM auto-verifies the invoice or the iteration cap is hit."
+                    )
+                if reval_cols[1].button("Revalidate now", use_container_width=True):
+                    before_snapshot = _snapshot(detail)
+                    with st.spinner("Running revalidation pipeline…"):
+                        reval = api_client.revalidate(invoice_id, triggered_by="manual_revalidate")
+                    if reval.get("ok"):
+                        db.clear_cache()
+                        after_detail = db.get_invoice_detail(invoice_id)
+                        st.session_state[diff_key] = {
+                            "before": before_snapshot,
+                            "after": _snapshot(after_detail) if after_detail else before_snapshot,
+                            "corrected_by": "system (manual revalidate)",
+                            "applied_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            "reval": reval,
+                        }
+                        st.rerun()
+                    else:
+                        st.error(f"Revalidation failed: {reval.get('error')}")
 
     with tab_findings:
         with st.container(border=True):

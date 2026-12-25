@@ -23,9 +23,9 @@ COPY requirements.txt .
 RUN uv pip install --system --no-cache -r requirements.txt
 
 # Offline RAGAS eval lives in its own venv (it pins older langchain than the app); built in the image so it survives container recreation.
-COPY eval/requirements.txt eval/requirements.txt
+COPY rag/eval/requirements.txt rag/eval/requirements.txt
 RUN python -m venv --system-site-packages /home/appuser/ragas-venv \
-    && /home/appuser/ragas-venv/bin/pip install --no-cache-dir -r eval/requirements.txt
+    && /home/appuser/ragas-venv/bin/pip install --no-cache-dir -r rag/eval/requirements.txt
 
 COPY . .
 

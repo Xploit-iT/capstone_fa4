@@ -32,6 +32,30 @@ def check_health() -> bool:
         return False
 
 
+def upload_invoices(files: list[tuple[str, bytes]]) -> dict:
+    try:
+        multipart_files = [
+            ("files", (file_name, content, "application/octet-stream"))
+            for file_name, content in files
+        ]
+        resp = requests.post(
+            f"{AGENT_URL}/invoices/upload",
+            files=multipart_files,
+            timeout=30,
+        )
+        return _result(resp)
+    except requests.RequestException as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def invoice_job_status(job_id: str) -> dict:
+    try:
+        resp = requests.get(f"{AGENT_URL}/invoices/jobs/{job_id}", timeout=5)
+        return _result(resp)
+    except requests.RequestException as exc:
+        return {"ok": False, "error": str(exc)}
+
+
 def start_eval(limit: int = 15) -> dict:
     try:
         return _result(requests.post(f"{AGENT_URL}/eval/run", params={"limit": limit}, timeout=10))

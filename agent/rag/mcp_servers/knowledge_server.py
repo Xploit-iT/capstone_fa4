@@ -16,7 +16,8 @@ from decimal import Decimal
 from llm import embedding_model
 from logging_setup import get_logger
 from mcp_servers.common import build_server, log_tool_errors
-from services import db, qdrant_store
+from services import db
+from rag.vector import qdrant_store
 
 logger = get_logger(__name__)
 

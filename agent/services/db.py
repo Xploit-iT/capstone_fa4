@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any
 
 
-from sqlalchemy import create_engine, select, delete, func
+from sqlalchemy import create_engine, select, delete, func, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import sessionmaker
 
@@ -292,6 +292,23 @@ def insert_revalidation_attempts(attempts: list[dict]) -> None:
             for attempt in attempts
         ])
         session.commit()
+
+
+def count_revalidation_runs(invoice_id: str) -> int:
+    """Number of distinct /revalidate runs already recorded for the invoice."""
+    with SessionLocal() as session:
+        return session.execute(
+            select(func.count(func.distinct(RevalidationHistory.run_id))).where(
+                RevalidationHistory.invoice_id == invoice_id
+            )
+        ).scalar_one()
+
+
+def set_recommendation(invoice_id: str, recommendation: str) -> None:
+    with SessionLocal() as session, session.begin():
+        session.execute(
+            update(InvoiceAudit).where(InvoiceAudit.invoice_id == invoice_id).values(recommendation=recommendation)
+        )
 
 
 def get_revalidation_history(invoice_id: str) -> list[dict]:

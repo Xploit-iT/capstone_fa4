@@ -30,13 +30,13 @@ def render() -> None:
     avg_conf_str = f"{float(avg_conf) * 100:.1f}%" if avg_conf is not None else "—"
 
     cards = [
-        kpi_card("Total invoices", f"{total:,}", "All-time processed", BRAND, "📄"),
-        kpi_card("Auto-approved", f"{auto_approved:,}", _pct(auto_approved, total), GREEN, "✅"),
+        kpi_card("Total invoices", f"{total:,}", "All-time processed", BRAND, ":material/receipt_long:"),
+        kpi_card("Auto-approved", f"{auto_approved:,}", _pct(auto_approved, total), GREEN, ":material/check:"),
         kpi_card("Manually approved", f"{manually_approved:,}",
-                 "Approved after human correction/revalidation" if manually_approved else "—", TEAL, "👍"),
-        kpi_card("Needs review", f"{needs_review:,}", _pct(needs_review, total), ORANGE, "🔍"),
-        kpi_card("Rejected", f"{rejected:,}", _pct(rejected, total), RED, "⛔"),
-        kpi_card("Avg. translation conf.", avg_conf_str, f"{failed} failed extractions", BRAND, "🌐"),
+                 "Approved after human correction/revalidation" if manually_approved else "—", TEAL, ":material/thumb_up:"),
+        kpi_card("Needs review", f"{needs_review:,}", _pct(needs_review, total), ORANGE, ":material/search:"),
+        kpi_card("Rejected", f"{rejected:,}", _pct(rejected, total), RED, ":material/block:"),
+        kpi_card("Avg. translation conf.", avg_conf_str, f"{failed} failed extractions", BRAND, ":material/globe:"),
     ]
     st.markdown(f'<div class="kpi-grid">{"".join(cards)}</div>', unsafe_allow_html=True)
     st.write("")

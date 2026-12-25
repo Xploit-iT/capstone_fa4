@@ -167,7 +167,7 @@ services:
       context: ./agent
     image: agent:1.0
     restart: unless-stopped
-    command: ["python", "-m", "mcp_servers.knowledge_server"]
+    command: ["python", "-m", "rag.mcp_servers.knowledge_server"]
     environment:
       KNOWLEDGE_MCP_PORT: 8023
       POSTGRES_HOST: postgres
@@ -261,6 +261,8 @@ services:
       context: ./agent
     image: agent:1.0
     restart: unless-stopped
+    group_add:
+      - "${HOST_INCOMING_GID:-1005}"
     environment:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: 5432
@@ -298,7 +300,7 @@ services:
       - ./data/incoming:/app/data/incoming
       - ./data/reports:/app/data/reports
       - ./configs:/app/configs:ro
-      - ./agent/eval/results:/app/eval/results
+      - ./agent/rag/eval/results:/app/rag/eval/results
       # Persists LLM Guard models (~1.5 GB) across rebuilds/recreates.
       - hf_cache:/home/appuser/.cache/huggingface
     depends_on:
@@ -348,9 +350,11 @@ services:
       # Read-only: the agent (nodes/reporter.py) is the sole writer of
       # {invoice_id}.json/.html; the UI only needs to display them.
       - ./data/reports:/app/data/reports:ro
-      # Read-only: agent/eval/run_ragas_eval.py is the sole writer of these
+      # Read-only: the Review tab shows the original invoice file next to the edit form.
+      - ./data/incoming:/app/data/incoming:ro
+      # Read-only: agent/rag/eval/run_ragas_eval.py is the sole writer of these
       # offline RAGAS benchmark results; the UI only displays them.
-      - ./agent/eval/results:/app/eval_results:ro
+      - ./agent/rag/eval/results:/app/eval_results:ro
     depends_on:
       postgres:
         condition: service_healthy

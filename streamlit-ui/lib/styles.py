@@ -5,6 +5,8 @@ canvas, white rounded cards with diffuse shadows, indigo/blue brand accents and
 bright status colours. Every tab uses these helpers so the look stays consistent.
 """
 
+from html import escape
+
 import streamlit as st
 
 # Agent output is free-form (e.g. "approve", "manual review", "flagged", "clean").
@@ -216,6 +218,47 @@ def inject_global_css() -> None:
         .inv-card-amount span { font-size: 0.85rem; color: #8F9BBA; font-weight: 500; }
         .muted { color: #8F9BBA; font-size: 0.85rem; }
 
+        /* Manual upload and per-file processing status */
+        .upload-summary {
+            background: #F7F9FD; border-radius: 16px; padding: 16px;
+            display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+        }
+        .upload-summary .count { font-size: 1.35rem; font-weight: 800; color: #1B2559; }
+        .upload-summary .name { font-size: 0.72rem; color: #8F9BBA; font-weight: 600; text-transform: uppercase; }
+        .process-card-head {
+            display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 14px;
+        }
+        .process-file { font-size: 1.02rem; font-weight: 700; color: #1B2559; overflow-wrap: anywhere; }
+        .process-meta { font-size: 0.78rem; color: #8F9BBA; margin-top: 3px; }
+        .process-stepper {
+            display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px;
+            margin: 4px 0 8px 0;
+        }
+        .process-step {
+            display: flex; align-items: center; gap: 8px; min-width: 0;
+            position: relative; color: #8F9BBA;
+        }
+        .process-step:not(:last-child)::after {
+            content: ""; height: 2px; background: #E0E5F2; flex: 1; min-width: 8px;
+        }
+        .process-node {
+            width: 28px; height: 28px; border-radius: 50%; flex-shrink: 0;
+            display: inline-flex; align-items: center; justify-content: center;
+            background: #EEF2FA; color: #8F9BBA; font-size: 0.78rem; font-weight: 800;
+        }
+        .process-label { font-size: 0.78rem; font-weight: 600; white-space: nowrap; }
+        .process-step.done { color: #01815A; }
+        .process-step.done .process-node { background: #E6FAF3; color: #01815A; }
+        .process-step.done:not(:last-child)::after { background: #01B574; }
+        .process-step.active { color: #4318FF; }
+        .process-step.active .process-node { background: #EDEBFF; color: #4318FF; }
+        .process-step.failed { color: #C23A2E; }
+        .process-step.failed .process-node { background: #FFEFEE; color: #C23A2E; }
+        @media (max-width: 900px) {
+            .process-stepper { grid-template-columns: 1fr; }
+            .process-step:not(:last-child)::after { display: none; }
+        }
+
         /* Source text and comparison panels on the Review page */
         .src-box {
             background: #F7F9FD; border: 1px solid #E0E5F2; border-radius: 14px; padding: 14px 16px;
@@ -275,6 +318,12 @@ def progress_rows(rows: list[tuple[str, str, float, str]]) -> str:
 
 def kpi_card(label: str, value: str, sub: str = "", accent: str = PRIMARY, icon: str = "") -> str:
     # accent-soft is the accent colour at ~12% opacity, used as the icon tile background.
+    if icon.startswith(":material/") and icon.endswith(":"):
+        icon_name = icon[len(":material/"):-1]
+        icon = (
+            '<span aria-hidden="true" style="font-family:\'Material Symbols Rounded\';'
+            f'font-weight:normal;font-style:normal;line-height:1;">{icon_name}</span>'
+        )
     icon_html = f'<div class="kpi-icon" style="--accent-soft:{accent}1F;">{icon}</div>' if icon else ""
     return (
         f'<div class="kpi-card">{icon_html}<div>'
@@ -282,3 +331,34 @@ def kpi_card(label: str, value: str, sub: str = "", accent: str = PRIMARY, icon:
         f'<div class="kpi-value">{value}</div>'
         f'<div class="kpi-sub">{sub}</div></div></div>'
     )
+
+
+def processing_stepper_html(
+    completed_steps: list[str],
+    current_step: str,
+    failed_step: str | None,
+) -> str:
+    labels = {
+        "upload": "Upload",
+        "extract": "Extract",
+        "translate": "Translate",
+        "validate": "Validate",
+        "recommend": "Recommend",
+    }
+    items = []
+    for step, label in labels.items():
+        if failed_step == step:
+            state, icon = "failed", "✕"
+        elif step in completed_steps:
+            state, icon = "done", "✓"
+        elif step == current_step:
+            state, icon = "active", "●"
+        else:
+            state, icon = "pending", "○"
+        items.append(
+            f'<div class="process-step {state}">'
+            f'<span class="process-node">{icon}</span>'
+            f'<span class="process-label">{escape(label)}</span>'
+            "</div>"
+        )
+    return f'<div class="process-stepper">{"".join(items)}</div>'

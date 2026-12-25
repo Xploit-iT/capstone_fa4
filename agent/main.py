@@ -1,48 +1,44 @@
+import json
 import os
+import re
 import subprocess
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from langgraph.checkpoint.postgres import PostgresSaver
 from pydantic import BaseModel
 
 from services import db
 from graph import build_graph
+import job_status
 from logging_setup import get_logger
-from mcp_client import MCPError
-from rag_graph import build_rag_graph
+from rag.graph.rag_graph import build_rag_graph
+from rag.query.query_service import QueryRequest, answer_query, get_chat_history
 from rag_rai import (
-    MAX_INPUT_TOKENS,
-    RAG_METRICS,
     finish_pipeline_trace,
-    finish_trace,
     flush_langfuse,
     pipeline_trace,
     rag_trace,
-    record_input_guard,
-    record_output_guard,
-    record_rag_scores,
-    scan_rag_input,
-    scan_rag_output,
-    trace_step,
     traced_node,
 )
-import query_agent
 
 logger = get_logger(__name__)
 
 INCOMING_DIR = os.environ.get("INCOMING_DIR", "/app/data/incoming")
 POLL_INTERVAL_SECONDS = 5
 SUPPORTED_EXTENSIONS = (".pdf", ".docx", ".png")
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 app_graph = None
 rag_app = None
 _checkpointer_cm = None
 _stop_monitor = threading.Event()
 _in_flight: set[str] = set()
+_upload_processing_lock = threading.Lock()
 
 
 def _conn_string() -> str:
@@ -129,6 +125,101 @@ def health():
     return {"status": "ok"}
 
 
+def _safe_upload_name(file_name: str) -> str:
+    original = Path(file_name or "invoice").name
+    suffix = Path(original).suffix.lower()
+    stem = re.sub(r"[^A-Za-z0-9_-]+", "-", Path(original).stem).strip("-") or "invoice"
+    return f"{stem}{suffix}"
+
+
+def _write_upload(file_name: str, content: bytes) -> Path:
+    safe_name = _safe_upload_name(file_name)
+    destination = Path(INCOMING_DIR) / safe_name
+    counter = 1
+    while True:
+        try:
+            with destination.open("xb") as output:
+                output.write(content)
+            return destination
+        except FileExistsError:
+            destination = Path(INCOMING_DIR) / f"{Path(safe_name).stem}-{counter}{Path(safe_name).suffix}"
+            counter += 1
+
+
+def _process_upload_job(job_id: str, file_path: Path, file_name: str) -> None:
+    try:
+        invoice_id = str(uuid.uuid4())
+        config = {"configurable": {"thread_id": invoice_id}}
+        inputs = {"file_path": str(file_path), "invoice_id": invoice_id}
+        with _upload_processing_lock:
+            with job_status.job_context(job_id):
+                with pipeline_trace(
+                    "Process Invoice",
+                    invoice_id,
+                    {"file_name": file_name},
+                    "manual-upload",
+                ) as root:
+                    final_state = app_graph.invoke(inputs, config) or {}
+                    finish_pipeline_trace(
+                        root,
+                        final_state,
+                        "SUCCESS" if final_state.get("validation_status") else "SKIPPED",
+                    )
+        job_status.mark_completed(job_id, final_state.get("invoice_id") or invoice_id)
+    except Exception as exc:
+        job = job_status.get_job(job_id) or {}
+        job_status.mark_failed(job_id, job.get("current_step") or "extract", str(exc))
+        logger.exception("Failed to process uploaded invoice %s", file_name)
+    finally:
+        _in_flight.discard(str(file_path))
+        flush_langfuse()
+
+
+@app.post("/invoices/upload")
+async def upload_invoices(files: list[UploadFile] = File(...)):
+    jobs = []
+    for upload in files:
+        job_id = str(uuid.uuid4())
+        file_name = upload.filename or "invoice"
+        file_path = None
+        job_status.create_job(job_id, file_name, upload.size or 0)
+
+        if Path(file_name).suffix.lower() not in SUPPORTED_EXTENSIONS:
+            job_status.mark_failed(job_id, "upload", "Unsupported file type")
+            jobs.append(job_status.get_job(job_id))
+            continue
+
+        try:
+            content = await upload.read(MAX_UPLOAD_BYTES + 1)
+            if len(content) > MAX_UPLOAD_BYTES:
+                raise ValueError("File exceeds the 20 MB upload limit")
+            job_status.set_file_size(job_id, len(content))
+            file_path = _write_upload(file_name, content)
+            _in_flight.add(str(file_path))
+            job_status.mark_upload_complete(job_id)
+            threading.Thread(
+                target=_process_upload_job,
+                args=(job_id, file_path, file_name),
+                daemon=True,
+            ).start()
+        except Exception as exc:
+            if file_path is not None:
+                _in_flight.discard(str(file_path))
+            job_status.mark_failed(job_id, "upload", str(exc))
+
+        jobs.append(job_status.get_job(job_id))
+
+    return {"jobs": jobs}
+
+
+@app.get("/invoices/jobs/{job_id}")
+def invoice_job_status(job_id: str):
+    job = job_status.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Processing job not found")
+    return job
+
+
 RAGAS_PYTHON = "/home/appuser/ragas-venv/bin/python"
 _eval_state = {"status": "idle", "error": None}
 _eval_lock = threading.Lock()
@@ -137,7 +228,7 @@ _eval_lock = threading.Lock()
 def _run_eval(limit: int):
     try:
         proc = subprocess.run(
-            [RAGAS_PYTHON, "-m", "eval.run_ragas_eval", "--limit", str(limit)],
+            [RAGAS_PYTHON, "-m", "rag.eval.run_ragas_eval", "--limit", str(limit)],
             cwd="/app", capture_output=True, text=True, timeout=1800,
         )
         if proc.returncode == 0:
@@ -164,6 +255,10 @@ def eval_status():
 
 
 MAX_REVALIDATION_ITERATIONS = int(os.environ.get("MAX_REVALIDATION_ITERATIONS", "5"))
+# Revalidation runs (reviewer clicks / saved corrections) after which an invoice that still is not
+# approved is rejected.
+MAX_REVALIDATION_ATTEMPTS = int(os.environ.get("MAX_REVALIDATION_ATTEMPTS", "3"))
+REPORTS_DIR = Path(os.environ.get("REPORTS_DIR", "/app/data/reports"))
 
 # Mirrors streamlit-ui/tabs/review.py's EDITABLE_FIELDS - the only header
 # fields a reviewer can actually correct via /feedback. Line items and other
@@ -251,12 +346,30 @@ def revalidate(invoice_id: str, triggered_by: str = "manual_revalidate"):
         return result
 
 
+def _reject_after_max_attempts(invoice_id: str, state: dict, last_attempt: dict, run_number: int) -> None:
+    """Final outcome once the reviewer has used up the allowed revalidation attempts without a fix."""
+    note = f"Rejected: still not approved after {run_number} revalidation attempts."
+    state["recommendation"] = "reject"
+    db.set_recommendation(invoice_id, "reject")
+    last_attempt["new_recommendation"] = "reject"
+    last_attempt["reason_after"] = f"{last_attempt['reason_after']} | {note}"
+
+    report_path = REPORTS_DIR / f"{invoice_id}.json"
+    try:
+        report = json.loads(report_path.read_text())
+        report["recommendation"] = "reject"
+        report["summary"] = f"{report.get('summary') or ''} {note}".strip()
+        report_path.write_text(json.dumps(report, indent=2))
+    except (OSError, json.JSONDecodeError) as exc:
+        logger.warning("Could not update report for %s after rejection: %s", invoice_id, exc)
+
+
 def _revalidate(invoice_id: str, triggered_by: str) -> dict:
     from nodes.indexer import indexing_node
     from nodes.reporter import reporting_node
     from a2a_client import A2AError
     from a2a_nodes import business_validation_node_a2a
-    from services import qdrant_store
+    from rag.vector import qdrant_store
 
     validate_business = traced_node("Business Validation", business_validation_node_a2a, "evaluator")
     report = traced_node("Reporting", reporting_node)
@@ -344,6 +457,11 @@ def _revalidate(invoice_id: str, triggered_by: str) -> dict:
         if auto_verified or unchanged_from_previous_iteration:
             break
 
+    auto_verified_final = attempts[-1]["auto_verified"] if attempts else False
+    run_number = db.count_revalidation_runs(invoice_id) + 1
+    if attempts and not auto_verified_final and run_number >= MAX_REVALIDATION_ATTEMPTS:
+        _reject_after_max_attempts(invoice_id, state, attempts[-1], run_number)
+
     db.insert_revalidation_attempts(attempts)
 
     return {
@@ -377,124 +495,14 @@ def feedback(req: FeedbackRequest):
     return {"status": "recorded"}
 
 
-BLOCKED_ANSWER = "Your request could not be processed because it violates safety guidelines."
-# Mirrors rag_graph.route_reflection's delivery threshold.
-RAG_REFUSAL_THRESHOLD = 0.7
-
-
-class QueryRequest(BaseModel):
-    question: str
-    invoice_id: str | None = None
-    thread_id: str | None = None
-
-
-def _rag_chat_config(thread_id: str | None) -> dict:
-    """Builds the LangGraph config for a RAG chat session.
-
-    Namespaced via a thread_id prefix, not checkpoint_ns: checkpoint_ns is
-    LangGraph's subgraph-path mechanism, not a free-form namespace string -
-    passing a non-empty checkpoint_ns to get_state()/update_state() makes it
-    look for a subgraph node by that name and raise "Subgraph rag_chat not
-    found" (rag_app has no such subgraph). Prefixing thread_id itself is a
-    plain string and achieves the same goal: these threads never collide
-    with the ingestion graph's invoice_id-keyed ones in the same shared
-    PostgresSaver checkpointer/langgraph schema.
-    """
-    return {"configurable": {"thread_id": f"rag_chat:{thread_id or 'anonymous'}"}}
-
-
 @app.post("/query")
 def query(req: QueryRequest):
     # The whole request runs inside one live LangFuse trace so every step below (guardrails, MCP tools,
     # graph nodes, LLM calls) is recorded with its real latency. Tracing is a no-op when LangFuse is off.
     with rag_trace(req.thread_id, req.invoice_id, req.question) as root:
-        return _answer_query(req, root)
-
-
-def _guard_output(answer: str) -> dict:
-    with trace_step("Output Guardrails", as_type="guardrail", input=answer) as step:
-        output_scan = scan_rag_output(answer)
-        record_output_guard(step, output_scan)
-    return output_scan
-
-
-def _answer_query(req: QueryRequest, root) -> dict:
-    # thread_id groups turns into one conversation so rag_graph.py's
-    # generation_node can see prior Q&A for follow-ups, and so
-    # GET /chat/{thread_id}/history can rehydrate the UI after a refresh.
-    config = _rag_chat_config(req.thread_id)
-
-    with trace_step("Input Guardrails", as_type="guardrail", input=req.question) as step:
-        input_scan = scan_rag_input(req.question)
-        record_input_guard(step, input_scan, MAX_INPUT_TOKENS)
-
-    if not input_scan["is_valid"]:
-        logger.warning("Blocked /query request (thread_id=%s): %s", req.thread_id, input_scan["reason"])
-        finish_trace(root, mode="blocked", status="BLOCKED", answer=BLOCKED_ANSWER, reason=input_scan["reason"])
-        return {"answer": BLOCKED_ANSWER, "mode": "blocked", "score": 0.0}
-
-    question = input_scan["sanitized_question"]
-
-    try:
-        history = (rag_app.get_state(config).values or {}).get("conversation_history") or []
-        structured = query_agent.answer_with_tools(question, req.invoice_id, history)
-
-        if structured is not None:
-            answer, tools = structured
-            answer = _guard_output(answer)["sanitized_answer"]
-            # This path never runs the graph, so conversation_history wouldn't
-            # otherwise capture it - update_state pushes it through the same
-            # accumulating channel (RAGState.conversation_history) as RAG turns,
-            # so a page refresh rehydrates the full transcript regardless of
-            # which path answered a given question.
-            rag_app.update_state(config, {"conversation_history": [{"question": question, "answer": answer}]})
-            finish_trace(root, mode="mcp", status="SUCCESS", answer=answer, tools=tools)
-            return {
-                "answer": answer,
-                "mode": "mcp",
-                "tools": tools,
-            }
-
-        with trace_step("Semantic RAG Graph", as_type="chain", input=question):
-            result = rag_app.invoke({
-                "question": question,
-                "invoice_id": req.invoice_id,
-                "retries": 0,
-            }, config)
-    except MCPError as exc:
-        logger.error("MCP call failed while answering %r: %s", question, exc)
-        raise HTTPException(status_code=502, detail=f"Knowledge/ERP MCP server unavailable or failed: {exc}")
-
-    rag_scores = {
-        metric: result.get(metric)
-        for metric in (*RAG_METRICS, "retries")
-        if result.get(metric) is not None
-    }
-    record_rag_scores(root, rag_scores)
-
-    if result["average_score"] <= RAG_REFUSAL_THRESHOLD:
-        finish_trace(root, mode="rag", status="UNGROUNDED", answer=None, **rag_scores)
-        return {
-            "answer": None,
-            "mode": "rag",
-            "message": "Could not produce a sufficiently grounded answer after 3 retries.",
-        }
-
-    answer = _guard_output(result["answer"])["sanitized_answer"]
-    finish_trace(root, mode="rag", status="SUCCESS", answer=answer, **rag_scores)
-
-    return {
-        "answer": answer,
-        "mode": "rag",
-        "score": result["average_score"],
-    }
+        return answer_query(req, root, rag_app)
 
 
 @app.get("/chat/{thread_id}/history")
-def get_chat_history(thread_id: str):
-    """Returns this thread's persisted conversation_history (RAGState, via
-    the PostgresSaver checkpointer) so the Streamlit UI can rebuild the
-    visible transcript after a page refresh instead of appearing empty."""
-    snapshot = rag_app.get_state(_rag_chat_config(thread_id))
-    history = (snapshot.values or {}).get("conversation_history") or []
-    return {"conversation_history": history}
+def chat_history(thread_id: str):
+    return get_chat_history(thread_id, rag_app)

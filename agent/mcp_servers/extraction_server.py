@@ -20,7 +20,7 @@ from config import load_rules
 from llm import llm
 from logging_setup import get_logger
 from mcp_servers.common import build_server, log_tool_errors
-from services import cache
+from rag import cache
 
 logger = get_logger(__name__)
 
