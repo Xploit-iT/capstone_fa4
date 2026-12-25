@@ -136,12 +136,12 @@ Inside `agent/`:
 | [adk_agents/](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/adk_agents) | Translation and business-validation ADK agents |
 | [mcp_client.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/mcp_client.py) | MCP client used by the orchestrator |
 | [mcp_servers/](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/mcp_servers) | The four FastMCP servers |
-| [query_agent.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/query_agent.py) | Tool-calling chat agent |
-| [rag_graph.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag_graph.py) | Self-reflective RAG LangGraph |
+| [query_agent.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag/query_agent.py) | Tool-calling chat agent |
+| [rag_graph.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag/rag_graph.py) | Self-reflective RAG LangGraph |
 | [rag_rai/](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag_rai) | Guardrails ([guards.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag_rai/guards.py)) and Langfuse tracing ([tracing.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag_rai/tracing.py)) |
 | [services/](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/services) | Postgres access (`db.py`), Qdrant (`qdrant_store.py`), Redis (`cache.py`) |
 | [nodes/](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/nodes) | LangGraph node implementations for the ingestion pipeline |
-| [eval/](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/eval) | Offline RAGAS evaluation |
+| [eval/](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag/eval) | Offline RAGAS evaluation |
 | [llm.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/llm.py), [config.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/config.py), [logging_setup.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/logging_setup.py) | Model clients, paths, logging |
 
 ---
@@ -332,7 +332,7 @@ MCP (Model Context Protocol) exposes tools over SSE. All four servers are built 
 | [extraction_server.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/mcp_servers/extraction_server.py) | 8022 | `extract_document_text`, `parse_invoice_fields` | Pipeline (extract, parse) |
 | [erp_server.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/mcp_servers/erp_server.py) | 8020 | `erp_get_purchase_order`, `erp_get_vendor`, `erp_get_sku_details` | Validation agent, chatbot |
 | [storage_server.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/mcp_servers/storage_server.py) | 8021 | `check_duplicate_invoice`, `save_invoice_audit_record`, `index_invoice_vectors`, `index_invoice_metadata` | Pipeline (write side) |
-| [knowledge_server.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/mcp_servers/knowledge_server.py) | 8023 | `search_invoice_text`, `get_invoice_record`, `query_invoices`, `get_invoice_discrepancies` | Chatbot (read side) |
+| [knowledge_server.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag.mcp_servers.knowledge_server.py) | 8023 | `search_invoice_text`, `get_invoice_record`, `query_invoices`, `get_invoice_discrepancies` | Chatbot (read side) |
 
 Notes:
 
@@ -350,7 +350,7 @@ Notes:
 The chatbot is served by `POST /query` in [main.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/main.py). It runs in this order:
 
 1. **Input guardrails** (`scan_rag_input`). See [guardrails](#responsible-ai-guardrails).
-2. **Query agent** ([query_agent.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/query_agent.py)). A tool-calling loop on Claude Haiku 4.5 with `bind_tools` over `query_invoices`, `search_invoice_text`, `get_invoice_record`, `get_invoice_discrepancies`, and `erp_get_purchase_order`. It runs at most `MAX_TOOL_STEPS=6` steps and keeps the last `MAX_HISTORY_TURNS=5` turns. Argument errors are returned to the model so it can correct them.
+2. **Query agent** ([query_agent.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag/query_agent.py)). A tool-calling loop on Claude Haiku 4.5 with `bind_tools` over `query_invoices`, `search_invoice_text`, `get_invoice_record`, `get_invoice_discrepancies`, and `erp_get_purchase_order`. It runs at most `MAX_TOOL_STEPS=6` steps and keeps the last `MAX_HISTORY_TURNS=5` turns. Argument errors are returned to the model so it can correct them.
 3. **Fallback to RAG.** If the query agent returns `None` (no answer within the step budget), `rag_app.invoke` runs the RAG graph.
 4. **Output guardrails** (`scan_rag_output`).
 
@@ -358,7 +358,7 @@ Threads are stored under `rag_chat:{thread_id}`. The prefix exists because LangG
 
 ### The RAG graph
 
-[rag_graph.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag_graph.py) is a self-reflective LangGraph:
+[rag_graph.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag/rag_graph.py) is a self-reflective LangGraph:
 
 ```
 retrieve --> augment --> generate --> reflect --(avg score > 0.7)--> finalize --> END
@@ -519,7 +519,7 @@ All models are called through Amazon Bedrock Converse in `AWS_REGION` (default `
 | Review | [review.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/streamlit-ui/tabs/review.py) | Postgres, plus `/feedback` and `/invoices/{id}/revalidate` |
 | Chatbot | [chatbot.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/streamlit-ui/tabs/chatbot.py) | `/query` and `/chat/{id}/history` |
 | Audit trail | [audit_trail.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/streamlit-ui/tabs/audit_trail.py) | Postgres and `data/reports` |
-| RAG eval | [rag_eval.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/streamlit-ui/tabs/rag_eval.py) | `agent/eval/results` (read-only) |
+| RAG eval | [rag_eval.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/streamlit-ui/tabs/rag_eval.py) | `agent/rag/eval/results` (read-only) |
 
 [lib/api_client.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/streamlit-ui/lib/api_client.py) wraps calls to the agent. Every call returns a dict with an `ok` field, so the UI can show errors without raising. Timeouts are 120 s for revalidation and 60 s for `/query`.
 
@@ -531,19 +531,19 @@ The reports and RAG results directories are mounted read-only into the UI contai
 
 ## Offline RAG evaluation (RAGAS)
 
-[agent/eval/run_ragas_eval.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/eval/run_ragas_eval.py) scores the RAG pipeline with RAGAS metrics: Faithfulness, AnswerRelevancy, ContextPrecision, and ContextRecall.
+[agent/rag/eval/run_ragas_eval.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag/eval/run_ragas_eval.py) scores the RAG pipeline with RAGAS metrics: Faithfulness, AnswerRelevancy, ContextPrecision, and ContextRecall.
 
 - It runs retrieve, augment, and generate once for each question. There is no retry loop, so the scores reflect the first attempt.
 - The project's Bedrock models are used as the judge and the embedder.
-- [eval/build_dataset.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/eval/build_dataset.py) is also in the eval package.
+- [eval/build_dataset.py](/home/labuser/final_proj/aug26-sp1-l1-fa4-proj-group-45/agent/rag/eval/build_dataset.py) is also in the eval package.
 
 Run it inside the agent container:
 
 ```bash
-docker compose exec agent python -m eval.run_ragas_eval --limit 15
+docker compose exec agent python -m rag.eval.run_ragas_eval --limit 15
 ```
 
-Results are written to `agent/eval/results/` and shown in the RAG eval tab.
+Results are written to `agent/rag/eval/results/` and shown in the RAG eval tab.
 
 ---
 
@@ -588,23 +588,35 @@ Service-to-service URLs (`TRANSLATION_AGENT_URL`, `VALIDATION_AGENT_URL`, `ERP_M
 
 ### Steps
 
+From a clean checkout, run the following from the repository root:
+
 ```bash
-# 1. Create the environment file and fill in credentials and A2A_AUTH_TOKEN
+# 1. Create the environment file from the committed template
 cp .env.example .env
 
-# 2. Build and start everything
-docker compose up --build
+# 2. Edit .env and set the required credentials
+#    - POSTGRES_PASSWORD
+#    - AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY
+#    - A2A_AUTH_TOKEN (use a long, random value)
 
-# 3. Open the UI and the API
+# 3. Build and start the stack in the background
+docker compose up --build -d
+
+# 4. Check that the services are healthy
+docker compose ps
+curl http://localhost:8000/health
+
+# 5. Open the UI and the API
 #    UI:  http://localhost:8501
 #    API: http://localhost:8000/docs
 
-# 4. Process an invoice: copy a document into the watched folder
+# 6. Process an invoice: copy a document into the watched folder
 cp sample_invoice.pdf data/incoming/
-
-# 5. Check the agent is healthy
-curl http://localhost:8000/health
 ```
+
+The `.env` file is ignored by Git and must not be committed. Compose reads it
+automatically from the repository root. Keep `A2A_AUTH_TOKEN` identical for the
+orchestrator and A2A agents; the provided template sets it as a shared value.
 
 The first start is slow. LLM Guard downloads about 1.5 GB of models into the `hf_cache` volume, and Postgres seeds the ERP and audit schemas on first boot.
 
@@ -647,3 +659,4 @@ MCP servers expose SSE at `/sse` and a plain `/health` route. Their auth is not 
 - **No automated tests in the tree.** No test files are tracked. The RAGAS evaluation is the only automated quality measure.
 - **Mock ERP.** It is a mock backed by seed data, not a real ERP integration.
 - **Local model downloads.** LLM Guard needs about 1.5 GB of models on first start. If the download fails, guardrails fall back to regex and heuristic checks only.
+# capstone_fa4
